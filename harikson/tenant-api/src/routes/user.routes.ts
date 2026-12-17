@@ -740,14 +740,17 @@ router.get('/billing', async (req: any, res) => {
     // method data attached); fall back to the tenant's own `plan` column
     // (e.g. still on the free tier, never paid) and look up that plan's
     // real limits/features directly.
-    const subRes = await pool.query(
-      `SELECT s.*, p.name as plan_name, p.price as plan_price, p.currency as plan_currency,
-              p.token_limit, p.storage_limit_gb, p.features
-       FROM subscriptions s
-       JOIN plans p ON p.id = s.plan_id
-       WHERE s.tenant_id = $1 AND s.status IN ('active', 'past_due')
-       ORDER BY s.created_at DESC LIMIT 1`,
-      [tenantId]
+    // Must use executeTenantQuery so RLS (tenant_isolation_tenant_app) sees app.current_tenant.
+    const subRes = await executeTenantQuery(tenantId, (client) =>
+      client.query(
+        `SELECT s.*, p.name as plan_name, p.price as plan_price, p.currency as plan_currency,
+                p.token_limit, p.storage_limit_gb, p.features
+         FROM subscriptions s
+         JOIN plans p ON p.id = s.plan_id
+         WHERE s.tenant_id = $1 AND s.status IN ('active', 'past_due')
+         ORDER BY s.created_at DESC LIMIT 1`,
+        [tenantId]
+      )
     ).catch(() => ({ rows: [] }));
 
     let sub: any = subRes.rows[0] || null;
@@ -783,11 +786,13 @@ router.get('/billing', async (req: any, res) => {
 
     // Real RAG storage and document count usage.
     const [storageRes, quotaInfo] = await Promise.all([
-      pool.query(
-        `SELECT COALESCE(SUM(file_size_bytes), 0) as total_bytes, COUNT(*)::int as doc_count
-         FROM knowledge_documents
-         WHERE tenant_id = $1 AND is_active = true AND status != 'failed'`,
-        [tenantId]
+      executeTenantQuery(tenantId, (client) =>
+        client.query(
+          `SELECT COALESCE(SUM(file_size_bytes), 0) as total_bytes, COUNT(*)::int as doc_count
+           FROM knowledge_documents
+           WHERE tenant_id = $1 AND is_active = true AND status != 'failed'`,
+          [tenantId]
+        )
       ).catch(() => ({ rows: [{ total_bytes: 0, doc_count: 0 }] })),
       DocumentQuotaService.resolveLimit(tenantId).catch(() => ({ limit: -1, plan: 'free' })),
     ]);
@@ -798,11 +803,29 @@ router.get('/billing', async (req: any, res) => {
     const messageLimit = plan.token_limit; // -1 = unlimited
     const storageLimit = plan.storage_limit_gb; // -1 = unlimited
 
-    const invRes = await pool.query(
-      `SELECT id, invoice_number as number, amount, currency, status, pdf_url as url, created_at as date
-       FROM invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100`,
-      [tenantId]
+    const invRes = await executeTenantQuery(tenantId, (client) =>
+      client.query(
+        `SELECT id, invoice_number as number, amount, currency, status, pdf_url as url, created_at as date
+         FROM invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100`,
+        [tenantId]
+      )
     ).catch(() => ({ rows: [] }));
+
+    let formattedFeatures: string[] = [];
+    if (Array.isArray(plan.features)) {
+      formattedFeatures = plan.features;
+    } else if (plan.features && typeof plan.features === 'object') {
+      const f = plan.features as Record<string, any>;
+      if (messageLimit === -1) formattedFeatures.push('Unlimited AI Messages');
+      else if (messageLimit > 0) formattedFeatures.push(`${Number(messageLimit).toLocaleString()} AI Messages / mo`);
+      if (storageLimit === -1) formattedFeatures.push('Unlimited Document Storage');
+      else if (storageLimit > 0) formattedFeatures.push(`${storageLimit >= 1024 ? `${Math.round(storageLimit / 1024)}TB` : `${storageLimit}GB`} Document Storage`);
+      if (f.rag_documents) formattedFeatures.push(`Up to ${Number(f.rag_documents).toLocaleString()} RAG Documents`);
+      if (f.api_access) formattedFeatures.push('Full API & Webhook Access');
+      if (f.custom_models) formattedFeatures.push('Custom AI Models');
+      if (f.priority_support) formattedFeatures.push(f.sla_hours ? `Priority Support (${f.sla_hours}h SLA)` : 'Priority 24/7 Support');
+      if (f.dpdp_compliance) formattedFeatures.push('DPDP Compliance & Audit Trail');
+    }
 
     const priceNum = parseFloat(sub?.plan_price ?? plan.price) || 0;
     const currency = '₹';
@@ -812,7 +835,7 @@ router.get('/billing', async (req: any, res) => {
       status: (sub?.status || tenant.status || 'active').toUpperCase(),
       planName: plan.plan_name || plan.name,
       price: priceNum > 0 ? `${currency}${priceNum} / month` : 'Free',
-      billingCycle: sub ? 'Monthly' : null,
+      billingCycle: sub ? (sub.metadata?.billing_cycle === 'annual' ? 'Annual' : 'Monthly') : null,
       nextBillingDate: dateFmt(sub?.current_period_end),
       currentPeriodEnd: sub?.current_period_end || null,
       paymentMethod,
@@ -831,7 +854,7 @@ router.get('/billing', async (req: any, res) => {
           countPct: docLimit > 0 ? Math.min(100, Math.round((docCount / docLimit) * 1000) / 10) : 0,
         },
       },
-      features: Array.isArray(plan.features) ? plan.features : [],
+      features: formattedFeatures,
       isTrial: req.entitlements?.isTrial || false,
       trialEndsAt: req.entitlements?.trialEndsAt || null,
       nextPaymentAmount: sub ? `${currency}${parseFloat(sub.amount ?? sub.plan_price) || priceNum}` : null,
