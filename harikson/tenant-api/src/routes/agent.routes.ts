@@ -16,7 +16,7 @@ router.get('/', requireScopes('chat:read'), async (req: any, res) => {
     const pagination = parsePagination(req, 50, 100);
     const [agentsRes, countRes] = await executeTenantQuery(req.tenant.id, async (client) => {
       const list = await client.query(
-        `SELECT id, name, model, system_prompt, status, total_requests, total_tokens, avg_response_time_ms, last_used_at, created_at
+        `SELECT id, name, description, model, system_prompt, temperature, status, success_count, error_count, created_at
          FROM agents
          WHERE tenant_id = $1 AND status != 'deleted'
          ORDER BY created_at DESC

@@ -552,7 +552,13 @@ async function handleChat(req: any, res: any) {
 
   let releaseSlot: (() => void) | null = null;
   try {
-  const { message, conversationId, agentId, model: rawModel = 'harikson-plus', stream = true, clientHistory, documentIds, collectionId } = req.body || {};
+  const rawBody = req.body || {};
+  let { message, conversationId, agentId, model: rawModel = 'harikson-plus', stream = true, clientHistory, documentIds, collectionId } = rawBody;
+  if (!message && Array.isArray(rawBody.messages) && rawBody.messages.length > 0) {
+    const lastUserMsg = [...rawBody.messages].reverse().find((m: any) => m?.role === 'user' && m?.content);
+    message = lastUserMsg?.content || rawBody.messages[rawBody.messages.length - 1]?.content;
+    if (!clientHistory) clientHistory = rawBody.messages;
+  }
   if (!message) return res.status(400).json({ error: 'Message text is required' });
 
   // Custom model entitlement check for rawModel
@@ -1127,7 +1133,140 @@ async function handleChat(req: any, res: any) {
         res.end();
       }
     } else {
-      return res.status(503).json({ error: AI_UNAVAILABLE_MSG });
+      // Non-streaming JSON completion (stream: false)
+      const ollamaUrl = process.env.OLLAMA_URL || process.env.OLLAMA_HOST || 'http://ollama:11434';
+      const ollamaKeepAlive = process.env.OLLAMA_KEEP_ALIVE || '30m';
+
+      const clientSystemMessage = Array.isArray(clientHistory)
+        ? clientHistory.find((m: any) => m.role === 'system' && m.content?.trim())
+        : null;
+      let baseSystemPrompt = (clientSystemMessage?.content || SYSTEM_PROMPT).trim();
+      if (pdfIntent.isPdfIntent && pdfIntent.type === 'GENERATE_NEW_PDF') {
+        baseSystemPrompt = `${PdfOrchestrator.getDocumentPromptDirective(pdfIntent)}\n\n${baseSystemPrompt}`;
+      } else if (baseSystemPrompt.length > 2500) {
+        baseSystemPrompt = baseSystemPrompt.slice(0, 2500);
+      }
+
+      const wrappedContext = ragContext && ragContext !== 'No matching context found in knowledge base.'
+        ? SecurityValidator.wrapUntrustedDocumentContext('Verified Document Context', ragContext)
+        : '';
+
+      const systemContent = wrappedContext
+        ? `${baseSystemPrompt}\n\nUse this verified document context to answer:\n\n${wrappedContext}`
+        : baseSystemPrompt;
+
+      let ollamaMessages: Array<{ role: string; content: string }> = [
+        { role: 'system', content: systemContent },
+      ];
+
+      if (Array.isArray(clientHistory) && clientHistory.length > 0) {
+        const historyMessages = clientHistory
+          .filter((m: any) => m.role !== 'system' && m.content?.trim())
+          .slice(-6)
+          .map((m: any) => ({
+            role: m.role,
+            content: String(m.content || '').slice(0, 500),
+          }));
+        ollamaMessages = [...ollamaMessages, ...historyMessages];
+      } else {
+        ollamaMessages.push({ role: 'user', content: message });
+      }
+
+      const finalUserMessage = message.length > 3000 ? message.slice(0, 3000) : message;
+      if (!clientHistory || ollamaMessages[ollamaMessages.length - 1]?.role !== 'user') {
+        ollamaMessages.push({ role: 'user', content: finalUserMessage });
+      } else {
+        ollamaMessages[ollamaMessages.length - 1].content = finalUserMessage;
+      }
+
+      const abortController = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
+      try {
+        releaseSlot = await globalInferenceQueue.acquire(currentConvId || `req_${Date.now()}`, abortController.signal);
+      } catch (queueErr: any) {
+        if (queueErr instanceof InferenceOverloadError || queueErr?.code === 'INFERENCE_OVERLOAD') {
+          return res.status(503).json({ error: queueErr.message, code: queueErr.code, retryAfter: queueErr.retryAfter });
+        }
+        if (queueErr instanceof InferenceQueueTimeoutError || queueErr?.code === 'INFERENCE_QUEUE_TIMEOUT') {
+          return res.status(504).json({ error: queueErr.message, code: queueErr.code });
+        }
+        throw queueErr;
+      }
+
+      try {
+        const ollamaRes = await axios.post(
+          `${ollamaUrl}/api/chat`,
+          {
+            model,
+            messages: ollamaMessages,
+            stream: false,
+            keep_alive: ollamaKeepAlive,
+          },
+          {
+            timeout: 300000,
+            signal: abortController.signal,
+          }
+        );
+
+        if (releaseSlot) {
+          releaseSlot();
+          releaseSlot = null;
+        }
+
+        const rawContent = ollamaRes.data?.message?.content || '';
+        let fullResponseText = ValidationService.sanitizeWhiteLabeling(rawContent);
+        const ollamaPromptTokens = ollamaRes.data?.prompt_eval_count || promptTokens || 0;
+        const completionTokens = ollamaRes.data?.eval_count || countExactTokens(fullResponseText);
+
+        if (retrievedCitations && retrievedCitations.length > 0 && !fullResponseText.includes('### Sources & Citations')) {
+          const uniqueCitations = new Map<string, any>();
+          for (const c of retrievedCitations) {
+            const key = `${c.filename}-${c.sourceLocation}`;
+            if (!uniqueCitations.has(key)) uniqueCitations.set(key, c);
+          }
+          const citationBlock = '\n\n---\n### Sources & Citations\n' +
+            Array.from(uniqueCitations.values()).slice(0, 4).map((c: any, i: number) =>
+              `${i + 1}. **${c.filename}** - *${c.sourceLocation}*`
+            ).join('\n');
+          fullResponseText += citationBlock;
+        }
+
+        try {
+          await executeTenantQuery(req.tenant.id, (client) =>
+            client.query(
+              `INSERT INTO messages (tenant_id, conversation_id, sender, content, tokens_used, prompt_tokens, completion_tokens)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              [req.tenant.id, currentConvId, 'assistant', fullResponseText, completionTokens, ollamaPromptTokens, completionTokens]
+            )
+          );
+        } catch (e) {
+          logger.error(e, 'Failed to save non-streaming assistant message');
+        }
+
+        return res.status(200).json({
+          conversationId: currentConvId,
+          title: currentConvTitle,
+          model: rawModel,
+          message: fullResponseText,
+          content: fullResponseText,
+          citations: retrievedCitations || [],
+          usage: {
+            prompt_tokens: ollamaPromptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: ollamaPromptTokens + completionTokens,
+          },
+        });
+      } catch (ollamaErr: any) {
+        if (releaseSlot) {
+          releaseSlot();
+          releaseSlot = null;
+        }
+        logger.error('Ollama non-streaming call failed:', ollamaErr?.message || ollamaErr);
+        return res.status(503).json({ error: AI_UNAVAILABLE_MSG });
+      }
     }
   } catch (err: any) {
     if (releaseSlot) {
