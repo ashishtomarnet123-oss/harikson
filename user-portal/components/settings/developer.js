@@ -76,11 +76,18 @@ export default function DeveloperSettings({ onClose, onTabChange, setActiveTab }
         }).catch(() => null);
         if (bRes && bRes.ok) {
           const bData = await bRes.json();
-          const p = (bData?.plan?.id || bData?.plan || 'free').toLowerCase();
+          const rawPlan = String(
+            bData?.planId || bData?.plan?.id || bData?.plan || bData?.planName || 'free'
+          ).toLowerCase();
+          const p = rawPlan.includes('enterprise')
+            ? 'enterprise'
+            : rawPlan.includes('professional') || rawPlan === 'pro'
+            ? 'professional'
+            : rawPlan.includes('starter')
+            ? 'starter'
+            : 'free';
           setCurrentPlan(p);
-          if (!['starter', 'professional', 'enterprise'].includes(p)) {
-            setPlanGated(true);
-          }
+          setPlanGated(!['starter', 'professional', 'enterprise'].includes(p));
         }
       } catch (_) {}
 
@@ -99,6 +106,7 @@ export default function DeveloperSettings({ onClose, onTabChange, setActiveTab }
 
       if (res && res.ok) {
         const data = await res.json();
+        setPlanGated(false);
         setKeys(Array.isArray(data) ? data : []);
       } else if (res && res.status === 403) {
         const errData = await res.json().catch(() => ({}));

@@ -833,6 +833,7 @@ router.get('/billing', async (req: any, res) => {
 
     res.json({
       status: (sub?.status || tenant.status || 'active').toUpperCase(),
+      planId: normalizePlanId(plan.plan_id || plan.id || tenant.plan),
       planName: plan.plan_name || plan.name,
       price: priceNum > 0 ? `${currency}${priceNum} / month` : 'Free',
       billingCycle: sub ? (sub.metadata?.billing_cycle === 'annual' ? 'Annual' : 'Monthly') : null,
