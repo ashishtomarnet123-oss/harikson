@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
-import { pool } from '../db/pool.js';
+import { pool, executeTenantQuery } from '../db/pool.js';
 import logger from '../utils/logger.js';
 
 export interface AuthenticatedUser {
@@ -54,10 +54,13 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
     }
   }
 
-  // 2. Developer API Key Authentication (Bearer hk_live_...)
-  if (authHeader.startsWith('Bearer hk_live_')) {
-    const rawKey = authHeader.substring(7).trim();
-    const keyHash = crypto.createHash('sha256').update(rawKey).digest('hex');
+  // 2. Developer API Key Authentication (Bearer hk_live_... or x-api-key: hk_live_...)
+  const apiKeyHeader = (req.headers['x-api-key'] as string) || '';
+  const bearerApiKey = authHeader.startsWith('Bearer hk_live_') ? authHeader.substring(7).trim() : '';
+  const rawApiKey = bearerApiKey || (apiKeyHeader.startsWith('hk_live_') ? apiKeyHeader.trim() : '');
+
+  if (rawApiKey) {
+    const keyHash = crypto.createHash('sha256').update(rawApiKey).digest('hex');
 
     pool
       .query(
@@ -151,10 +154,10 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
           trialEndsAt: null,
         };
 
-        // Fire-and-forget: update last_used_at timestamp
-        pool
-          .query('UPDATE tenant_api_keys SET last_used_at = NOW() WHERE id = $1', [key.id])
-          .catch(() => {});
+        // Fire-and-forget: update last_used_at timestamp inside tenant RLS context
+        executeTenantQuery(key.resolved_tenant_id, (client) =>
+          client.query('UPDATE tenant_api_keys SET last_used_at = NOW() WHERE id = $1', [key.id])
+        ).catch(() => {});
 
         return next();
       })

@@ -191,11 +191,15 @@ app.use(async (req, res, next) => {
       tenant = tenantRes.rows[0];
     }
     
-    if (!tenant && authHeader.startsWith('Bearer hk_live_')) {
-      const apiKey = authHeader.substring(7);
+    const apiKeyHeader = (req.headers['x-api-key'] as string) || '';
+    const bearerApiKey = authHeader.startsWith('Bearer hk_live_') ? authHeader.substring(7).trim() : '';
+    const rawApiKey = bearerApiKey || (apiKeyHeader.startsWith('hk_live_') ? apiKeyHeader.trim() : '');
+
+    if (!tenant && rawApiKey) {
+      const keyHash = crypto.createHash('sha256').update(rawApiKey).digest('hex');
       const keyRes = await pool.query(
-        'SELECT t.* FROM tenants t JOIN tenant_api_keys k ON k.tenant_id = t.id WHERE k.key_prefix = $1 AND k.status = \'active\'',
-        [apiKey.substring(0, 12)]
+        'SELECT t.* FROM tenants t JOIN tenant_api_keys k ON k.tenant_id = t.id WHERE k.key_hash = $1 AND k.status = \'active\'',
+        [keyHash]
       ).catch(() => ({ rows: [] }));
       tenant = keyRes.rows[0];
     }
